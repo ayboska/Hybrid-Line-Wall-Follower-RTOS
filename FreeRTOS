@@ -1,0 +1,333 @@
+#include <Arduino.h>
+
+  // ================= PIN MOTOR =================
+  #define ENA 14 // PWM Motor Kiri
+  #define ENB 13 // PWM Motor Kanan
+  #define IN1 33 // Kontrol Motor Kiri (Maju)
+  #define IN2 25 // Kontrol Motor Kiri (Mundur)
+  #define IN3 26 // Kontrol Motor Kanan (Maju)
+  #define IN4 27 // Kontrol Motor Kanan (Mundur)
+
+  // ================= PIN SENSOR ULTRASONIC =================
+  #define trigDepan 4
+  #define echoDepan 32
+  #define trigKanan 15
+  #define echoKanan 34
+
+  // ================= PIN SENSOR LINE FOLLOWER =================
+  #define irKiri 18  // Pin Sensor Garis Kiri
+  #define irKanan 19 // Pin Sensor Garis Kanan
+
+  // ================= KONFIGURASI KECEPATAN & JARAK =================
+  const int speedMajuA = 110; // Kecepatan dasar Kanan
+  const int speedMajuB = 120; // Kecepatan dasar Kiri
+  const int speedPivot = 120; // Kecepatan saat mencari dinding yang hilang
+  const int speedBelok = 120; // Kecepatan putar tajam saat menghindar / meluruskan
+  const int LINE_TURN_REV =
+      50; // Kecepatan mundur roda saat koreksi di mode garis
+
+  // Anti-stall: Batas PWM minimum agar roda tidak macet/mendengung
+  const int MIN_PWM = 60;
+  const int MAX_PWM = 255;
+
+  const int TARGET_KANAN = 7; // cm. Jarak ideal robot dari tembok kanan
+  const int BATAS_DEPAN = 22;  // cm. Jarak minimal sebelum nabrak depan
+  const int BATAS_HILANG = 30; // cm. Jika sensor kanan > 24cm, tembok dianggap hilang
+
+  // ================= VARIABEL LOGIKA BELOK & TRANSISI =================
+  bool isTurningRight = false;
+  unsigned long turnStartTime = 0;
+  const unsigned long TURN_DURATION =
+      350; // ms. Durasi belok hindar rintangan depan
+
+  // Manuver untuk MELURUSKAN diri kembali ke jalur setelah selesai menyusur
+  // dinding
+  enum StatusKembaliJalur {
+    KEMBALI_IDLE,
+    KEMBALI_LEPAS_GARIS,
+    KEMBALI_CARI_GARIS
+  };
+
+  StatusKembaliJalur statusKembaliJalur = KEMBALI_IDLE;
+
+  // STATE MODE ROBOT
+  // false = mode LINE FOLLOWER (ikut garis hitam)
+  // true  = mode WALL FOLLOWER (susur dinding kanan pakai PID setelah hindar
+  // halangan)
+  bool modeWallFollower = false;
+
+  // ================= VARIABEL PID =================
+  const float Kp = 2;
+  const float Ki = 0.01;
+  const float Kd = 0.5;
+
+  float error = 0, lastError = 0;
+  float integral = 0;
+  unsigned long lastTimeMotor = 0;
+
+  // ================= VARIABEL FREERTOS =================
+  volatile int jarakDepan = 999;
+  volatile int jarakKanan = 999;
+  volatile int statusGarisKiri = 0;
+  volatile int statusGarisKanan = 0;
+  volatile unsigned long sensorTime = 0;
+
+  SemaphoreHandle_t mutexSensor;
+  TaskHandle_t TaskSensorHandle;
+  TaskHandle_t TaskMotorHandle;
+
+  // ================= FUNGSI PEMBACAAN ULTRASONIC =================
+  long bacaUltrasonic(int trig, int echo) {
+    digitalWrite(trig, LOW);
+    delayMicroseconds(2);
+    digitalWrite(trig, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trig, LOW);
+
+    long duration = pulseIn(echo, HIGH, 6000);
+    if (duration == 0)
+      return 999;
+    return duration * 0.034 / 2;
+  }
+
+  // ================= FUNGSI KONTROL MOTOR =================
+  int normalisasiPwm(int speed) {
+    if (speed == 0)
+      return 0;
+    int mag = abs(speed);
+    if (mag < MIN_PWM)
+      mag = MIN_PWM;
+    if (mag > MAX_PWM)
+      mag = MAX_PWM;
+    return (speed > 0) ? mag : -mag;
+  }
+
+  void setMotor(int speedKiri, int speedKanan) {
+    speedKiri = normalisasiPwm(speedKiri);
+    speedKanan = normalisasiPwm(speedKanan);
+
+    if (speedKiri > 0) {
+      digitalWrite(IN1, HIGH);
+      digitalWrite(IN2, LOW);
+    } else if (speedKiri < 0) {
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, HIGH);
+    } else {
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, LOW);
+    }
+    analogWrite(ENA, abs(speedKiri));
+
+    if (speedKanan > 0) {
+      digitalWrite(IN3, HIGH);
+      digitalWrite(IN4, LOW);
+    } else if (speedKanan < 0) {
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, HIGH);
+    } else {
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, LOW);
+    }
+    analogWrite(ENB, abs(speedKanan));
+  }
+
+  void resetPid(int jarakKananSaatIni) {
+    integral = 0;
+    lastError = jarakKananSaatIni - TARGET_KANAN;
+  }
+
+  bool sedangKembaliKeJalur() { return statusKembaliJalur != KEMBALI_IDLE; }
+
+  void mulaiKembaliKeJalur() { statusKembaliJalur = KEMBALI_LEPAS_GARIS; }
+
+  void selesaiKembaliKeJalur(int jarakKananSaatIni) {
+    statusKembaliJalur = KEMBALI_IDLE;
+    modeWallFollower = false;
+    resetPid(jarakKananSaatIni);
+  }
+
+  void jalankanStatusKembaliKeJalur(int garisKiri, int garisKanan,
+                                    int jarakKananSaatIni) {
+    switch (statusKembaliJalur) {
+    case KEMBALI_LEPAS_GARIS:
+      // Bergerak maju sedikit untuk melewati garis agar poros roda mendekati
+      // garis
+      setMotor(speedMajuB, speedMajuA);
+
+      // Tunggu sampai kedua sensor lepas dari garis lama.
+      if (garisKiri == LOW && garisKanan == LOW) {
+        statusKembaliJalur = KEMBALI_CARI_GARIS;
+      }
+      break;
+
+    case KEMBALI_CARI_GARIS:
+      // Putar KANAN untuk mencari garis kembali
+      setMotor(speedBelok, -speedBelok);
+
+      // Setelah lepas, tunggu garis ditemukan lagi lalu balik ke line follower.
+      if (garisKiri == HIGH || garisKanan == HIGH) {
+        selesaiKembaliKeJalur(jarakKananSaatIni);
+      }
+      break;
+
+    case KEMBALI_IDLE:
+      break;
+    }
+  }
+
+  // ================= TASK 1: BACA SENSOR (Core 0) =================
+  void TaskSensor(void *pvParameters) {
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    for (;;) {
+      long d = bacaUltrasonic(trigDepan, echoDepan);
+      vTaskDelay(pdMS_TO_TICKS(10));
+      long k = bacaUltrasonic(trigKanan, echoKanan);
+
+      int bacaIrKiri = digitalRead(irKiri);
+      int bacaIrKanan = digitalRead(irKanan);
+
+      if (xSemaphoreTake(mutexSensor, portMAX_DELAY)) {
+        jarakDepan = d;
+        jarakKanan = k;
+        statusGarisKiri = bacaIrKiri;
+        statusGarisKanan = bacaIrKanan;
+        sensorTime = micros();
+        xSemaphoreGive(mutexSensor);
+      }
+
+      xTaskNotifyGive(TaskMotorHandle);
+      vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(20));
+    }
+  }
+
+  // ================= TASK 2: LOGIKA ROBOT (Core 1) =================
+  void TaskMotor(void *pvParameters) {
+    int jd, jk, garisKiri, garisKanan;
+    lastTimeMotor = micros();
+
+    for (;;) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+      if (xSemaphoreTake(mutexSensor, portMAX_DELAY)) {
+        jd = jarakDepan;
+        jk = jarakKanan;
+        garisKiri = statusGarisKiri;
+        garisKanan = statusGarisKanan;
+        xSemaphoreGive(mutexSensor);
+      }
+
+      unsigned long now = micros();
+      float dt = (float)(now - lastTimeMotor) / 1000000.0;
+      if (dt <= 0.0)
+        dt = 0.001;
+      lastTimeMotor = now;
+
+      // ================= PENGAMBILAN KEPUTUSAN =================
+
+      // 1. KONDISI SEDANG BELOK KANAN MENGHINDARI TEMBOK DEPAN
+      if (isTurningRight) {
+        setMotor(speedBelok, -speedBelok); // Putar KANAN tajam
+
+        if (millis() - turnStartTime >= TURN_DURATION) {
+          isTurningRight = false;
+          modeWallFollower = true; // Pindah ke susur dinding pasca menghindar
+          resetPid(jk);
+        }
+      }
+
+      // 2. KONDISI SEDANG MANUVER KEMBALI KE JALUR LURUS BERDASARKAN STATUS
+      else if (sedangKembaliKeJalur()) {
+        jalankanStatusKembaliKeJalur(garisKiri, garisKanan, jk);
+      }
+
+      // 3. TRIGGER MULAI BELOK (Jika depan buntu & sedang berada di mode normal)
+      else if (jd < BATAS_DEPAN) {
+        isTurningRight = true;
+        turnStartTime = millis();
+      }
+
+      // 4. KONDISI MODE WALL FOLLOWER
+      else if (modeWallFollower) {
+
+        // JIKA SALAH SATU ATAU KEDUA SENSOR DETEKSI HITAM -> MULAI MANUVER
+        // KEMBALI KE JALUR Catatan: Menggunakan OR (||) agar jauh lebih sensitif.
+        // Saat menyusur tembok, robot pasti mendatangi garis dari posisi miring,
+        // sehingga jarang sekali kedua sensor akan mengenai garis secara
+        // bersamaan persis.
+        if (garisKiri == HIGH || garisKanan == HIGH) {
+          mulaiKembaliKeJalur();
+        }
+        // KONDISI TEMBOK KANAN HILANG
+        else if (jk > BATAS_HILANG) {
+          setMotor(45, speedPivot); // Belok mencari dinding kembali
+          resetPid(jk);
+        }
+        // KONDISI AMAN: WALL FOLLOWING MENGGUNAKAN PID
+        else {
+          error = (float)(jk - TARGET_KANAN);
+          float P = Kp * error;
+
+          integral = integral + (error * dt);
+          integral = constrain(integral, -30.0f, 30.0f);
+          float I = Ki * integral;
+          float D = Kd * ((error - lastError) / dt);
+          lastError = error;
+          float koreksi = P + I + D;
+
+          int spdKiri = constrain(speedMajuB - (int)koreksi, 0, MAX_PWM);
+          int spdKanan = constrain(speedMajuA + (int)koreksi, 0, MAX_PWM);
+          setMotor(spdKiri, spdKanan);
+        }
+      }
+
+      // 5. KONDISI MODE LINE FOLLOWER (JALUR UTAMA SEBELUM ADA HALANGAN)
+      else {
+        // Jika salah satu atau kedua sensor mendeteksi garis hitam
+        if (garisKiri == HIGH || garisKanan == HIGH) {
+          if (garisKiri == HIGH && garisKanan == HIGH) {
+            setMotor(speedMajuB, speedMajuA); // Keduanya hitam: Maju Lurus
+          } else if (garisKiri == HIGH && garisKanan == LOW) {
+            setMotor(speedMajuB, -LINE_TURN_REV); // Koreksi sesuai hardware asli
+          } else { // garisKiri == LOW && garisKanan == HIGH
+            setMotor(-LINE_TURN_REV, speedMajuA); // Koreksi sesuai hardware asli
+          }
+        }
+        // Kedua sensor di area putih & tidak ada halangan depan: Maju Lurus bebas
+        else {
+          setMotor(speedMajuB, speedMajuA);
+        }
+
+        // Reset PID agar bersih saat tiba-tiba masuk Wall Follower
+        resetPid(jk);
+      }
+    }
+  }
+
+  // ================= SETUP UTAMA =================
+  void setup() {
+    Serial.begin(115200);
+
+    pinMode(ENA, OUTPUT);
+    pinMode(ENB, OUTPUT);
+    pinMode(IN1, OUTPUT);
+    pinMode(IN2, OUTPUT);
+    pinMode(IN3, OUTPUT);
+    pinMode(IN4, OUTPUT);
+
+    pinMode(trigDepan, OUTPUT);
+    pinMode(echoDepan, INPUT);
+    pinMode(trigKanan, OUTPUT);
+    pinMode(echoKanan, INPUT);
+
+    pinMode(irKiri, INPUT);
+    pinMode(irKanan, INPUT);
+
+    mutexSensor = xSemaphoreCreateMutex();
+
+    xTaskCreatePinnedToCore(TaskSensor, "BacaSensor", 2048, NULL, 1,
+                            &TaskSensorHandle, 0);
+    xTaskCreatePinnedToCore(TaskMotor, "GerakMotor", 2048, NULL, 2,
+                            &TaskMotorHandle, 1);
+  }
+
+  void loop() { vTaskDelete(NULL); }
